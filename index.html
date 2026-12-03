@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Version: 2026.11.07_09.11（GitHub Pages 版） -->
+<!-- Version: 2026.12.03_13.19（GitHub Pages 版；新增「月確認」）｜2026.11.07_09.11 -->
 <html>
 <head>
 <meta charset="utf-8">
@@ -70,6 +70,12 @@
   #msg { color:var(--bad); margin:8px 4px; white-space:pre-line; }
   #staffSel { font-size:14px; padding:5px; border:1px solid #c7ccd4; border-radius:8px; max-width:45%; }
   .ro { background:#fff4e5; color:var(--warn); font-size:13px; padding:6px 10px; border-radius:8px; margin-bottom:8px; }
+  /* 2026.12.03 月確認 */
+  .cfbar { background:#e8f0fe; color:#174ea6; font-size:14px; padding:8px 10px; border-radius:8px; margin-bottom:8px; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .cfbar .link { color:#174ea6; font-weight:600; white-space:nowrap; }
+  .cfi { border-top:1px dashed var(--line); padding:8px 0; }
+  .cfi:first-of-type { border-top:0; }
+  .cfi textarea { width:100%; font-size:16px; padding:8px; border:1px solid #c7ccd4; border-radius:8px; font-family:inherit; }
 </style>
 </head>
 <body>
@@ -81,9 +87,11 @@
 </header>
 <main>
   <div id="msg">載入中…</div>
+  <div id="cfBar" class="cfbar" style="display:none;"></div>
   <div id="paneE"></div>
+  <div id="cfBox" style="display:none;"></div>
   <div id="paneS" style="display:none;"></div>
-  <div class="ver-foot">v2026.11.07-gh3 · <a href="#" onclick="logoutDevice(); return false;">登出這台裝置</a>（公用或借來的手機、電腦用完請按）</div>
+  <div class="ver-foot">v2026.12.03-gh4 · <a href="#" onclick="logoutDevice(); return false;">登出這台裝置</a>（公用或借來的手機、電腦用完請按）</div>
 </main>
 <div class="savebar" id="savebar"><span id="dirtyTxt"></span><button id="undoBtn">還原</button><button id="saveBtn" class="pri">儲存</button></div>
 
@@ -340,6 +348,7 @@ function load(ym) {
     if (seq !== SEQ) return;
     $('msg').textContent = '';
     setData(d);
+    if (!CF_TRIED) { CF_TRIED = true; loadConfirm(); }   // 2026.12.03：月確認（第一次讀到畫面後才讀，避免和驗證流程互搶）
     cacheWrite(D_FRESH, null);
     if (STATS) { applyStats(STATS); cacheWrite(D_FRESH, STATS); }
     else if (CACHED_STATS && CACHED_STATS.code === d.code && CACHED_STATS.ym === d.ym) applyStats(JSON.parse(JSON.stringify(CACHED_STATS)));   // 新統計到了會覆蓋
@@ -434,8 +443,8 @@ function goYm(ym) {
 }
 function confirmLeave() { return !dirtyDays().length || confirm('還有 ' + dirtyDays().length + ' 天沒儲存，確定要離開這個月嗎？（沒儲存的會不見）'); }
 
-$('tabE').onclick = () => { TAB = 'E'; $('tabE').className = 'on'; $('tabS').className = ''; $('paneE').style.display = ''; $('paneS').style.display = 'none'; };
-$('tabS').onclick = () => { TAB = 'S'; $('tabS').className = 'on'; $('tabE').className = ''; $('paneS').style.display = ''; $('paneE').style.display = 'none'; };
+$('tabE').onclick = () => { TAB = 'E'; $('tabE').className = 'on'; $('tabS').className = ''; $('paneE').style.display = ''; $('paneS').style.display = 'none'; renderCf(); };
+$('tabS').onclick = () => { TAB = 'S'; $('tabS').className = 'on'; $('tabE').className = ''; $('paneS').style.display = ''; $('paneE').style.display = 'none'; renderCf(); };
 
 // ---- 時間換算 ----
 const hhmmToClock = (v) => { if (v === '' || v == null) return ''; const n = Number(v); if (!isFinite(n)) return ''; const h = Math.floor(n / 100), m = n % 100; return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m; };
@@ -708,6 +717,82 @@ function renderS() {
   h += '<p class="note">數字依填寫檔目前內容即時計算（已儲存的才算），算法與主控相同；正式數字以每月 1 日自動結算後為準。<br>'
     + '「計入上限加班時數」＝平日加班（運輸組為平日超出時數）＋休息日出勤時數，每月上限 ' + D.cap + ' 小時。</p>';
   $('paneS').innerHTML = h;
+}
+
+// ---- 2026.12.03：月確認 ----
+// 每月結算後，主控寄信請員工核對該月統計；員工在這裡按「確認無誤」或「有疑問」。
+// 後台沒有這個功能（舊版、正式版尚未上線）或讀取失敗時，整段不顯示、不跳錯誤。
+// 管理者檢視別人（STAFF）時不顯示：只有本人能回覆自己的月份。
+let CF = null;          // { items: [{ ym, result, sent, replied, summary, text, open }], days }；null＝不顯示
+let CF_TRIED = false;
+let CF_OPEN = '';       // 展開「有疑問」文字框的月份
+let CF_BUSY = false;
+const CF_WAIT = ['待確認', '逾期未提異議'];
+const CF_CLS = { '待確認': 'warn', '逾期未提異議': 'warn', '有疑問': 'bad', '確認無誤': 'ok' };
+function loadConfirm() {
+  if (STAFF) { CF = null; renderCf(); return; }
+  api().withSuccessHandler((r) => { CF = r && Array.isArray(r.items) ? r : null; renderCf(); })
+    .withFailureHandler(() => { CF = null; renderCf(); })
+    .getMyConfirm();
+}
+function cfKey(ym) { return String(ym).replace('/', ''); }
+function cfItemHtml(x) {
+  const k = cfKey(x.ym), cls = CF_CLS[x.result] || '';
+  let h = '<div class="cfi">'
+    + '<div class="kv" style="border:0;padding:0 0 4px;"><span style="color:var(--fg);font-weight:600;">' + escG(x.ym) + '</span>'
+    + '<span class="num ' + (cls === 'ok' ? '' : cls) + '"' + (cls === 'ok' ? ' style="color:var(--ok);"' : '') + '>' + escG(x.result) + '</span></div>'
+    + '<div class="note" style="margin:0 0 4px;">' + escG(x.summary) + '</div>'
+    + '<div class="note" style="margin:0 0 6px;">寄出 ' + escG(x.sent) + (x.replied ? '　回覆 ' + escG(x.replied) : '') + '</div>';
+  if (x.text) h += '<div class="ro" style="margin:0 0 6px;">你的疑問：' + escG(x.text) + '</div>';
+  if (CF_OPEN === x.ym) {
+    h += '<textarea id="cfTxt_' + k + '" maxlength="1000" rows="3" placeholder="哪一天、哪個數字不對？例如：11/10 加班少算 1 小時"></textarea>'
+      + '<div class="seg" style="margin:6px 0 0;"><button id="cfSend_' + k + '" class="on">送出疑問</button><button id="cfCancel_' + k + '">取消</button></div>';
+  } else {
+    h += '<div class="seg" style="margin:0;">'
+      + (x.result !== '確認無誤' ? '<button id="cfOk_' + k + '">確認無誤</button>' : '')
+      + '<button id="cfAsk_' + k + '">' + (x.result === '有疑問' ? '補充疑問' : '有疑問') + '</button></div>';
+  }
+  return h + '</div>';
+}
+function renderCf() {
+  const bar = $('cfBar'), box = $('cfBox');
+  if (!bar || !box) return;
+  const items = CF && !STAFF ? CF.items.filter((x) => x.open) : [];   // 解除結算中的月份先不顯示
+  const pend = items.filter((x) => CF_WAIT.indexOf(x.result) >= 0);
+  bar.style.display = TAB === 'E' && pend.length ? '' : 'none';
+  bar.innerHTML = pend.length ? '<span>📋 ' + escG(pend.map((x) => x.ym).join('、')) + ' 上班時數待你確認</span><button class="link" id="cfGo">前往確認 ›</button>' : '';
+  if ($('cfGo')) $('cfGo').onclick = () => $('tabS').onclick();
+  // 重畫前留住正在打的疑問（切換分頁時不會不見）
+  const t0 = CF_OPEN && $('cfTxt_' + cfKey(CF_OPEN));
+  const draft = t0 ? t0.value : '';
+  box.style.display = TAB === 'S' && items.length ? '' : 'none';
+  if (!items.length) { box.innerHTML = ''; return; }
+  box.innerHTML = '<div class="card"><h2>月確認 <span class="tag ' + (pend.length ? '' : 'ok') + '">' + (pend.length ? pend.length + ' 個月待回覆' : '已回覆') + '</span></h2>'
+    + items.map(cfItemHtml).join('')
+    + '<p class="note" style="margin:8px 0 0;">出勤以紙本出勤卡為準，這裡是請你核對系統統計。寄出 ' + escG(CF.days) + ' 天內沒有回覆會記為「逾期未提異議」，這不代表你同意，之後仍可回覆。需要出勤紀錄副本可以向管理者申請。</p></div>';
+  items.forEach((x) => {
+    const k = cfKey(x.ym);
+    const on = (id, fn) => { const el = $(id + k); if (el) el.onclick = fn; };
+    on('cfOk_', () => { if (confirm('確認 ' + x.ym + ' 的上班時數統計無誤？')) cfSubmit(x.ym, 'ok', ''); });
+    on('cfAsk_', () => { CF_OPEN = x.ym; renderCf(); const t = $('cfTxt_' + k); if (t) t.focus(); });
+    on('cfCancel_', () => { CF_OPEN = ''; renderCf(); });
+    on('cfSend_', () => {
+      const t = String(($('cfTxt_' + k) || {}).value || '').trim();
+      if (!t) { alert('請寫下哪裡有疑問'); return; }
+      cfSubmit(x.ym, 'ask', t);
+    });
+  });
+  if (CF_OPEN && draft) { const t = $('cfTxt_' + cfKey(CF_OPEN)); if (t) t.value = draft; }
+}
+function cfSubmit(ym, result, text) {
+  if (CF_BUSY) return;
+  CF_BUSY = true;
+  api().withSuccessHandler(() => {
+    CF_BUSY = false;
+    CF_OPEN = '';
+    flashNote(result === 'ok' ? '已確認 ' + ym + '，謝謝。' : '已送出疑問，管理者會處理。');
+    loadConfirm();
+  }).withFailureHandler((e) => { CF_BUSY = false; alert('送出失敗：' + errG(e)); }).submitMyConfirm(ym, result, text);
 }
 </script>
 </body>
